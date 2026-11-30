@@ -88,22 +88,36 @@
       register: concert_app
       when: not demo_mode
 
-    - name: Collect the build artifacts already on the application
+    - name: Read the application topology
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/applications/{{ app_name }}/topology"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: concert_topology
+      when: not demo_mode
+
+    - name: Collect build artifact ids from the topology
       ansible.builtin.set_fact:
-        artifact_ids: "{{ (concert_app.json.associations.build_artifacts | default(concert_app.json.build_artifacts) | default([])) | map(attribute='id') | list }}"
-        concert_app_keys: "{{ concert_app.json.keys() | list }}"
+        concert_app_id: "{{ concert_app.json.id }}"
+        artifact_ids: "{{ concert_topology.json.build_artifacts | default([]) | map(attribute='id') | list }}"
+        topology_keys: "{{ concert_topology.json.keys() | list }}"
       when: not demo_mode
 
     - name: Fail when the application has no build artifact to update
       ansible.builtin.fail:
-        msg: "Concert application {{ app_name }} returned keys {{ concert_app_keys | default([]) }} and no build artifact ids."
+        msg: "Concert topology for {{ app_name }} returned keys {{ topology_keys | default([]) }} and no build artifact ids."
       when:
         - not demo_mode
         - artifact_ids | default([]) | length == 0
 
     - name: Update the Concert application
       ansible.builtin.uri:
-        url: "{{ concert_url }}/applications/{{ app_name }}"
+        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
         method: PATCH
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
