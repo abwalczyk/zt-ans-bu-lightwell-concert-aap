@@ -186,11 +186,14 @@
         - not demo_mode
         - not (already_current | bool)
 
+    # `environment` is an Ansible magic variable. Using that name here stored
+    # an empty list, and the upload that Concert accepted (job 1360, HTTP 202)
+    # carried `"environments": [[]]`. The library version stayed 1.4.200.
     - name: Add the environments from the topology
       ansible.builtin.set_fact:
-        sbom_environments: "{{ sbom_environments | default([]) + [environment] }}"
+        sbom_environments: "{{ sbom_environments | default([]) + [env_component] }}"
       vars:
-        environment:
+        env_component:
           bom-ref: "environment:{{ item.name }}"
           type: environment
           name: "{{ item.name }}"
@@ -236,6 +239,14 @@
         - not demo_mode
         - not (already_current | bool)
 
+    - name: Fail when the definition would upload an empty environment
+      ansible.builtin.fail:
+        msg: "SBOM environments were not objects: {{ concert_sbom.environments }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+        - concert_sbom.environments | default([]) | length == 0 or concert_sbom.environments[0].name is not defined
+
     - name: Write the application definition
       ansible.builtin.copy:
         dest: /tmp/wire-transfer-svc-concertdef.json
@@ -263,6 +274,16 @@
         validate_certs: false
         status_code: [200, 202]
       register: concert_upload
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Record the ingestion event
+      ansible.builtin.debug:
+        msg: >-
+          Concert accepted the SBOM (HTTP {{ concert_upload.status }}).
+          Event {{ concert_upload.json.event_ids | default([]) | first | default('') }}.
+          Environments {{ concert_sbom.environments | map(attribute='name') | list }}.
       when:
         - not demo_mode
         - not (already_current | bool)
