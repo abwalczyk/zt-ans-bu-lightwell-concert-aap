@@ -1,11 +1,21 @@
 ---
 # Update Concert SBOM Inventory
-# Updates application's SBOM with new package version after the Lightwell update
-# has been deployed and validated.
+# Records the deployed package version on the application's library.
+#
+# Concert stores that version on the build-artifact instance
+# (library_version), not on the application object. Job 1353 PATCHed
+# /core/api/v1/applications/<id> with the existing artifact ids and Concert
+# returned success without changing h2 from 1.4.200. Job 1356 read the
+# instance back: name maven/com.h2database/h2, library_version 1.4.200.
+# The ingestion that created this application is a complete ConcertDef 1.0.2
+# application SBOM. Uploading one that contains only the new component
+# replaces the application and drops the rest, so this playbook sends the
+# topology it just read and changes only the remediated library version,
+# then refuses success until a later GET shows that version alone.
 #
 # Required extra vars:
-#   application: Application name (e.g., flask-api-app)
-#   package: Package name (e.g., pyyaml)
+#   application / target_app: Application name (e.g., wire-transfer-svc)
+#   package / package_name: Package name (e.g., h2)
 #   previous_version: Version before the update
 #   new_version: Lightwell remediated version now deployed
 #   validation_passed: Boolean indicating validation success
@@ -19,23 +29,19 @@
     concert_api_key: "{{ lookup('env', 'CONCERT_API_TOKEN') | default('', true) }}"
     # These names must not repeat the variable they read. A play var of the
     # form `package: "{{ package | default(package_name) }}"` is a recursive
-    # template, and both the demo message and the PATCH body failed on it
-    # before Concert was ever called. Measured with the job 1325 extra vars:
-    # ansible-playbook died in the uri task with "maximum recursion depth
-    # exceeded" on `package`. Extra vars still override these.
+    # template, and both the demo message and the write failed on it before
+    # Concert was ever called. Measured with the job 1325 extra vars:
+    # ansible-playbook died with "maximum recursion depth exceeded" on
+    # `package`. Extra vars still override these.
     instance_id: "{{ concert_instance_id | default('0000-0000-0000-0000', true) }}"
-    app_name: "{{ target_app | default('flask-api-app') }}"
-    pkg_name: "{{ package_name | default('pyyaml') }}"
+    app_name: "{{ target_app | default(application) | default('flask-api-app') }}"
+    pkg_name: "{{ package_name | default(package) | default('pyyaml') }}"
     prior_version: "{{ previous_version }}"
     updated_version: "{{ new_version }}"
     passed: "{{ validation_passed | default(false) }}"
     image_ref: "{{ container_image | default('') }}"
     demo_mode: "{{ lab_demo_mode | default(true) | bool }}"
-    # Job 1337 called {{ concert_url }}/applications/{{ app_name }}/sbom and
-    # Concert returned 404. The documented update is
-    # PATCH /concert/core/api/v1/applications/<id> with the application's
-    # existing build-artifact ids. v1 is the same host as the v2 inventory URL.
-    concert_v1: "{{ concert_url | regex_replace('/api/v2$', '/api/v1') }}"
+    concert_ingest: "{{ concert_url | regex_replace('/core/api/v2$', '/ingestion/api/v1/upload_files') }}"
 
   tasks:
     - name: Report the SBOM write-back without calling Concert (demo mode)
@@ -45,35 +51,6 @@
           {{ pkg_name }} {{ prior_version }} -> {{ updated_version }} on
           {{ app_name }}.
       when: demo_mode
-
-    - name: List Concert applications
-      ansible.builtin.uri:
-        url: "{{ concert_url }}/applications"
-        method: GET
-        headers:
-          Authorization: "C_API_KEY {{ concert_api_key }}"
-          InstanceId: "{{ instance_id }}"
-          Accept: application/json
-        validate_certs: false
-        status_code: 200
-      register: concert_search
-      when: not demo_mode
-
-    - name: Keep the matching Concert application id
-      ansible.builtin.set_fact:
-        concert_app_id: "{{ matched.id | default(matched.name) | default('') }}"
-      vars:
-        rows: "{{ concert_search.json.applications | default(concert_search.json | default([])) }}"
-        exact: "{{ rows | selectattr('name', 'equalto', app_name) | list }}"
-        matched: "{{ (exact | first) | default({}) }}"
-      when: not demo_mode
-
-    - name: Fail when Concert has no such application
-      ansible.builtin.fail:
-        msg: "Concert has no application named {{ app_name }}."
-      when:
-        - not demo_mode
-        - concert_app_id | default('') | length == 0
 
     - name: Read the Concert application
       ansible.builtin.uri:
@@ -101,46 +78,237 @@
       register: concert_topology
       when: not demo_mode
 
-    - name: Collect build artifact ids from the topology
-      ansible.builtin.set_fact:
-        concert_app_id: "{{ concert_app.json.id }}"
-        artifact_ids: "{{ concert_topology.json.build_artifacts | default([]) | map(attribute='id') | list }}"
-        topology_keys: "{{ concert_topology.json.keys() | list }}"
-      when: not demo_mode
-
-    - name: Fail when the application has no build artifact to update
-      ansible.builtin.fail:
-        msg: "Concert topology for {{ app_name }} returned keys {{ topology_keys | default([]) }} and no build artifact ids."
-      when:
-        - not demo_mode
-        - artifact_ids | default([]) | length == 0
-
-    - name: Update the Concert application
+    - name: Read library instances
       ansible.builtin.uri:
-        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
-        method: PATCH
+        url: "{{ concert_url }}/build_artifacts/{{ item.id }}/instances"
+        method: GET
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
           InstanceId: "{{ instance_id }}"
-          Content-Type: application/json
           Accept: application/json
-        body_format: json
-        body:
-          associations:
-            build_artifacts: "{{ artifact_ids }}"
         validate_certs: false
-        status_code: [200, 204]
-      register: concert_update_response
+        status_code: 200
+      loop: "{{ concert_topology.json.build_artifacts | default([]) | selectattr('type', 'equalto', 'library') | list }}"
+      loop_control:
+        label: "{{ item.name | default('library') }}"
+      register: library_pages
       when: not demo_mode
+
+    - name: Keep the package instances this deployment replaces
+      ansible.builtin.set_fact:
+        library_instances: "{{ pages | map(attribute='instances') | flatten }}"
+        package_instances: "{{ matched }}"
+      vars:
+        pages: "{{ library_pages.results | default([]) | selectattr('json', 'defined') | map(attribute='json') | list }}"
+        matched: "{{ pages | map(attribute='instances') | flatten | selectattr('build_artifact_name', 'equalto', pkg_name) | list }}"
+      when: not demo_mode
+
+    - name: Fail when Concert has no instance of this package
+      ansible.builtin.fail:
+        msg: "Concert topology for {{ app_name }} has no library instance named {{ pkg_name }}."
+      when:
+        - not demo_mode
+        - package_instances | default([]) | length == 0
+
+    - name: Record whether the deployed version is already the one stored
+      ansible.builtin.set_fact:
+        already_current: "{{ current_versions == [updated_version] }}"
+      vars:
+        current_versions: "{{ package_instances | map(attribute='library_version') | unique | list }}"
+      when: not demo_mode
+
+    - name: Refuse to upload a definition that would drop the rest of the application
+      ansible.builtin.fail:
+        msg: >-
+          Refusing a partial SBOM for {{ app_name }}. Topology keys
+          {{ concert_topology.json.keys() | list }},
+          source repos {{ concert_topology.json.source_repos | default([]) | length }},
+          environments {{ concert_topology.json.environments | default([]) | length }}.
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+        - >-
+          (concert_topology.json.source_repos | default([]) | length == 0) or
+          (concert_topology.json.environments | default([]) | length == 0) or
+          (concert_topology.json.build_artifacts | default([]) | length == 0)
+
+    - name: Start the component list from the libraries
+      ansible.builtin.set_fact:
+        nested_components: []
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Add each library at the version Concert should keep
+      ansible.builtin.set_fact:
+        nested_components: "{{ nested_components + [component] }}"
+      vars:
+        component:
+          bom-ref: "library:{{ item.name }}"
+          type: library
+          name: "{{ item.name }}"
+          version: "{{ updated_version if (item.build_artifact_name == pkg_name) else item.library_version }}"
+      loop: "{{ library_instances }}"
+      loop_control:
+        label: "{{ item.name | default('library') }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Add the source repositories from the topology
+      ansible.builtin.set_fact:
+        nested_components: "{{ nested_components + [component] }}"
+      vars:
+        component:
+          bom-ref: "repository:coderepo:github:{{ item.name | default(app_name) }}"
+          type: code
+          name: "{{ item.name | default(app_name) }}"
+          purl: "{{ item.repo_url }}"
+      loop: "{{ concert_topology.json.source_repos | default([]) }}"
+      loop_control:
+        label: "{{ item.name | default(app_name) }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Add the container images from the topology
+      ansible.builtin.set_fact:
+        nested_components: "{{ nested_components + [component] }}"
+      vars:
+        component:
+          bom-ref: "container:{{ item.name }}"
+          type: container
+          name: "{{ item.name }}"
+      loop: "{{ concert_topology.json.build_artifacts | default([]) | selectattr('type', 'in', ['image', 'container']) | list }}"
+      loop_control:
+        label: "{{ item.name | default('image') }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Add the environments from the topology
+      ansible.builtin.set_fact:
+        sbom_environments: "{{ sbom_environments | default([]) + [environment] }}"
+      vars:
+        environment:
+          bom-ref: "environment:{{ item.name }}"
+          type: environment
+          name: "{{ item.name }}"
+      loop: "{{ concert_topology.json.environments | default([]) }}"
+      loop_control:
+        label: "{{ item.name | default('environment') }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Build the complete application definition
+      ansible.builtin.set_fact:
+        concert_sbom:
+          bomFormat: ConcertDef
+          specVersion: "1.0.2"
+          metadata:
+            timestamp: "{{ ansible_date_time.iso8601 }}"
+            type: application
+            component:
+              name: "{{ app_name }}"
+              version: "{{ concert_app.json.version | default('1.0.0') }}"
+            business:
+              name: Acme Inc.
+              units:
+                - name: Payments
+                  email: payments@acme.example
+                  phone: "(000) 000-0000"
+          components:
+            - bom-ref: "build:{{ app_name }}"
+              type: build
+              name: "{{ app_name }}"
+              version: "{{ concert_app.json.version | default('1.0.0') }}"
+              components: "{{ nested_components }}"
+          environments: "{{ sbom_environments }}"
+          tags: "{{ app_tags }}"
+          properties:
+            - name: application_criticality
+              value: "{{ concert_app.json.criticality | default(5) | string }}"
+      vars:
+        raw_tags: "{{ concert_app.json.tags | default([]) }}"
+        app_tags: "{{ raw_tags if (raw_tags | length > 0 and raw_tags[0] is string) else ['pci', 'high-risk'] }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Write the application definition
+      ansible.builtin.copy:
+        dest: /tmp/wire-transfer-svc-concertdef.json
+        content: "{{ concert_sbom | to_nice_json }}"
+        mode: "0600"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Upload the application definition
+      ansible.builtin.uri:
+        url: "{{ concert_ingest }}"
+        method: POST
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        body_format: form-multipart
+        body:
+          data_type: application_sbom
+          filename:
+            filename: wire-transfer-svc.json
+            mime_type: application/json
+            content: "{{ lookup('file', '/tmp/wire-transfer-svc-concertdef.json') }}"
+        validate_certs: false
+        status_code: [200, 202]
+      register: concert_upload
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Read the library version Concert stored
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/build_artifacts/{{ package_instances[0].build_artifact_id }}/instances"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: version_readback
+      until: stored_versions == [updated_version]
+      retries: 18
+      delay: 10
+      vars:
+        stored_versions: "{{ version_readback.json.instances | default([]) | selectattr('build_artifact_name', 'equalto', pkg_name) | map(attribute='library_version') | unique | sort | list }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Use the version already stored when no upload was required
+      ansible.builtin.set_fact:
+        stored_version: "{{ package_instances[0].library_version }}"
+      when:
+        - not demo_mode
+        - already_current | bool
+
+    - name: Use the version read back after the upload
+      ansible.builtin.set_fact:
+        stored_version: "{{ version_readback.json.instances | selectattr('build_artifact_name', 'equalto', pkg_name) | map(attribute='library_version') | unique | first }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
 
     - name: Publish the write-back for the workflow
       ansible.builtin.set_stats:
         data:
-          concert_application_id: "{{ concert_app_id }}"
-          concert_write_status: updated
+          concert_application_id: "{{ concert_app.json.id }}"
+          concert_write_status: "{{ 'already_current' if (already_current | bool) else 'updated' }}"
           concert_package: "{{ pkg_name }}"
           concert_previous_version: "{{ prior_version }}"
-          concert_new_version: "{{ updated_version }}"
+          concert_new_version: "{{ stored_version }}"
       when: not demo_mode
 
     - name: Display Concert inventory update results
@@ -149,12 +317,12 @@
           ==========================================
           Concert Inventory Updated
           ==========================================
-          Application: {{ app_name }} ({{ concert_app_id }})
+          Application: {{ app_name }} ({{ concert_app.json.id }})
           Package: {{ pkg_name }}
-          Version Change: {{ prior_version }} -> {{ updated_version }}
-          Build artifacts confirmed: {{ artifact_ids | length }}
+          Version requested: {{ prior_version }} -> {{ updated_version }}
+          Version stored: {{ stored_version }}
           Container Image: {{ image_ref | default('N/A') }}
-          Validation: {{ 'PASSED' if passed else 'FAILED' }}
+          Validation: {{ 'PASSED' if (passed | bool) else 'FAILED' }}
           Timestamp: {{ ansible_date_time.iso8601 }}
           ==========================================
       when: not demo_mode
