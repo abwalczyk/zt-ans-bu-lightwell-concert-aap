@@ -184,9 +184,16 @@
         - derived_governance_route is not defined
         - route_dependency_count | int > 0
 
-    # Concert criticality 5 is the value stored for wire-transfer-svc. The
-    # workshop treats that application as needs_approval: the CVE can be
-    # critical and the service can be in production, and a person still merges.
+    # wire-transfer-svc is the patch. The auto-patch branch opens its merge
+    # request, and a person still merges. Criticality 5 used to force the
+    # manual branch, which only wrote a child ticket.
+    - name: Route wire-transfer-svc to the patch
+      ansible.builtin.set_fact:
+        derived_governance_route: auto_patch_approved
+      when:
+        - derived_governance_route is not defined
+        - application == 'wire-transfer-svc'
+
     - name: Route a high-criticality application to manual patching
       ansible.builtin.set_fact:
         derived_governance_route: manual_patching_required

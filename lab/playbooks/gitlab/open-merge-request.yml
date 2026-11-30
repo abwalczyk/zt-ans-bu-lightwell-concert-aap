@@ -1,10 +1,9 @@
 ---
 # Open a GitLab merge request for wire-transfer-svc.
 #
-# Start execution 6faa5208 took the manual route and skipped the CI/CD
-# handover. That handover only asks the agent for a JSON recommendation, so
-# neither the manual path nor the auto-approved path opened a merge request.
-# This play runs before the route switch. Any other application is left alone.
+# The patch route for wire-transfer-svc opens this merge request. A manual,
+# already-patched, or fallback decision does not run this play. Any other
+# application is left alone.
 #
 # The token arrives as GITLAB_TOKEN from the job credential. It is not an
 # extra var, so it is not stored on the workflow.
