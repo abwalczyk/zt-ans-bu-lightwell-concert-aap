@@ -1,0 +1,68 @@
+---
+# Read-only shape of the Concert library the write-back has to change.
+# Prints names, ids, and library versions. Does not print the API key.
+- name: Describe Concert library versions
+  hosts: localhost
+  gather_facts: false
+  vars:
+    concert_url: "{{ concert_api_url | default('', true) }}"
+    concert_api_key: "{{ lookup('env', 'CONCERT_API_TOKEN') | default('', true) }}"
+    instance_id: "{{ concert_instance_id | default('0000-0000-0000-0000', true) }}"
+    app_name: "{{ target_app | default('wire-transfer-svc') }}"
+    pkg_name: "{{ package_name | default('h2') }}"
+
+  tasks:
+    - name: Read the application topology
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/applications/{{ app_name }}/topology"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: topology
+
+    - name: Summarize build artifacts
+      ansible.builtin.debug:
+        msg: "{{ row }}"
+      vars:
+        row:
+          id: "{{ item.id | default('') }}"
+          name: "{{ item.name | default('') }}"
+          type: "{{ item.type | default('') }}"
+          keys: "{{ item.keys() | list }}"
+      loop: "{{ topology.json.build_artifacts | default([]) }}"
+      loop_control:
+        label: "{{ item.name | default('artifact') }}"
+
+    - name: Read each artifact's instances
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/build_artifacts/{{ item.id }}/instances"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: [200, 404]
+      loop: "{{ topology.json.build_artifacts | default([]) }}"
+      loop_control:
+        label: "{{ item.name | default('artifact') }}"
+      register: instance_pages
+
+    - name: Summarize library instances
+      ansible.builtin.debug:
+        msg:
+          artifact: "{{ item.item.name | default('') }}"
+          status: "{{ item.status | default('') }}"
+          page_keys: "{{ (item.json | default({})).keys() | list }}"
+          count: "{{ (item.json.instances | default([])) | length }}"
+          sample_keys: "{{ ((item.json.instances | default([{}]))[0] | default({})).keys() | list }}"
+          versions: "{{ item.json.instances | default([]) | map(attribute='library_version') | list }}"
+          names: "{{ item.json.instances | default([]) | map(attribute='name') | list }}"
+      loop: "{{ instance_pages.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name | default('artifact') }}"
+      when: item.status | default(0) | int == 200
