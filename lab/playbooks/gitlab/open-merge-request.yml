@@ -1,0 +1,170 @@
+---
+# Open a GitLab merge request for wire-transfer-svc.
+#
+# Start execution 6faa5208 took the manual route and skipped the CI/CD
+# handover. That handover only asks the agent for a JSON recommendation, so
+# neither the manual path nor the auto-approved path opened a merge request.
+# This play runs before the route switch. Any other application is left alone.
+#
+# The token arrives as GITLAB_TOKEN from the job credential. It is not an
+# extra var, so it is not stored on the workflow.
+
+- name: Open a wire-transfer merge request
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_name: "{{ target_app | default('') }}"
+    pkg_name: "{{ package_name | default('h2') }}"
+    pkg_version: "{{ package_version | default('') }}"
+    cve: "{{ fixes_cve | default('') }}"
+    parent: "{{ parent_incident | default('') }}"
+    gitlab_url: "{{ gitlab_base_url | default('https://gitlab.apps.cluster-rlzwp.dyn.redhatworkshops.io') }}"
+    project_ref: "{{ gitlab_project_id | default('1') }}"
+
+  tasks:
+    - name: Write the GitLab merge-request client
+      ansible.builtin.copy:
+        dest: /tmp/open-wire-transfer-mr.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import ssl
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          app = os.environ.get("TARGET_APP", "")
+          version = os.environ.get("PACKAGE_VERSION", "")
+          package = os.environ.get("PACKAGE_NAME", "")
+          cve = os.environ.get("FIXES_CVE", "")
+          parent = os.environ.get("PARENT_INCIDENT", "")
+          base = os.environ.get("GITLAB_URL", "").rstrip("/")
+          project = os.environ.get("GITLAB_PROJECT_ID", "1")
+          token = os.environ.get("GITLAB_TOKEN", "")
+
+          def emit(payload, code=0):
+              print(json.dumps(payload))
+              raise SystemExit(code)
+
+          if app != "wire-transfer-svc":
+              emit({"status": "skipped", "url": "", "iid": "", "branch": "", "previous": "", "version": version})
+
+          if not token or not version or not base:
+              emit({"status": "error", "message": "GitLab token, package version, or URL is missing."}, 1)
+
+          context = ssl._create_unverified_context()
+
+          def call(method, path, payload=None, raw=False):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(base + "/api/v4" + path, data=data, method=method)
+              request.add_header("PRIVATE-TOKEN", token)
+              if payload is not None:
+                  request.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(request, context=context, timeout=40) as response:
+                      body = response.read()
+                      if raw:
+                          return response.status, body.decode()
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")[:300]
+                  emit({"status": "error", "message": "GitLab HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
+
+          branch = "lightwell-" + version.replace("/", "-")
+          status, opened = call(
+              "GET",
+              "/projects/%s/merge_requests?state=opened&source_branch=%s" % (project, urllib.parse.quote(branch)),
+          )
+          if opened:
+              emit({
+                  "status": "opened",
+                  "url": opened[0].get("web_url", ""),
+                  "iid": opened[0].get("iid", ""),
+                  "branch": branch,
+                  "previous": "",
+                  "version": version,
+              })
+
+          status, content = call(
+              "GET",
+              "/projects/%s/repository/files/%s/raw?ref=main" % (project, urllib.parse.quote("k8s/deployment.yaml", safe="")),
+              raw=True,
+          )
+          marker = 'lightwell.package: "'
+          start = content.find(marker)
+          if start < 0:
+              emit({"status": "error", "message": "k8s/deployment.yaml has no lightwell.package label."}, 1)
+          start += len(marker)
+          current = content[start:content.find('"', start)]
+          if current == version:
+              emit({"status": "already_current", "url": "", "iid": "", "branch": "", "previous": current, "version": version})
+
+          updated = content.replace(marker + current + '"', marker + version + '"', 1)
+          env_marker = 'value: "' + current + '"'
+          if env_marker not in updated:
+              emit({"status": "error", "message": "LIGHTWELL_PACKAGE is not set to the labeled version."}, 1)
+          updated = updated.replace(env_marker, 'value: "' + version + '"', 1)
+
+          message = "Lightwell package update for wire-transfer-svc"
+          detail = "Update %s to %s." % (package or "the package", version)
+          if parent:
+              detail += " Parent %s." % parent
+          if cve:
+              detail += " Fixes %s." % cve
+          status, commit = call("POST", "/projects/%s/repository/commits" % project, {
+              "branch": branch,
+              "start_branch": "main",
+              "commit_message": message + "\n\n" + detail,
+              "actions": [{"action": "update", "file_path": "k8s/deployment.yaml", "content": updated}],
+          })
+          status, mr = call("POST", "/projects/%s/merge_requests" % project, {
+              "source_branch": branch,
+              "target_branch": "main",
+              "title": message,
+              "description": detail + "\n\nPackage label %s -> %s." % (current, version),
+              "remove_source_branch": True,
+          })
+          emit({
+              "status": "opened",
+              "url": mr.get("web_url", ""),
+              "iid": mr.get("iid", ""),
+              "branch": branch,
+              "previous": current,
+              "version": version,
+              "commit": (commit.get("short_id") or "")[:12],
+          })
+
+    - name: Ask GitLab to open the merge request
+      ansible.builtin.command: python3 /tmp/open-wire-transfer-mr.py
+      environment:
+        TARGET_APP: "{{ app_name }}"
+        PACKAGE_VERSION: "{{ pkg_version }}"
+        PACKAGE_NAME: "{{ pkg_name }}"
+        FIXES_CVE: "{{ cve }}"
+        PARENT_INCIDENT: "{{ parent }}"
+        GITLAB_URL: "{{ gitlab_url }}"
+        GITLAB_PROJECT_ID: "{{ project_ref }}"
+      register: mr_run
+      changed_when: "'\"status\": \"opened\"' in mr_run.stdout"
+
+    - name: Read the merge-request result
+      ansible.builtin.set_fact:
+        mr_result: "{{ mr_run.stdout | from_json }}"
+
+    - name: Publish the merge request for the workflow
+      ansible.builtin.set_stats:
+        data:
+          gitlab_mr_status: "{{ mr_result.status }}"
+          gitlab_mr_url: "{{ mr_result.url | default('') }}"
+          gitlab_mr_iid: "{{ mr_result.iid | default('') }}"
+          gitlab_branch: "{{ mr_result.branch | default('') }}"
+          gitlab_previous_package: "{{ mr_result.previous | default('') }}"
+          gitlab_new_package: "{{ mr_result.version | default('') }}"
+
+    - name: Show the merge request
+      ansible.builtin.debug:
+        msg: >-
+          {{ app_name }} merge request {{ mr_result.status }}.
+          {{ mr_result.url | default('no url') }}
+          {{ mr_result.previous | default('') }} -> {{ mr_result.version | default('') }}
