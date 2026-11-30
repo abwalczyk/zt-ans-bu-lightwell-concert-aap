@@ -17,47 +17,115 @@
   vars:
     concert_url: "{{ concert_api_url | default('', true) }}"
     concert_api_key: "{{ lookup('env', 'CONCERT_API_TOKEN') | default('', true) }}"
-    concert_instance_id: "{{ concert_instance_id | default('0000-0000-0000-0000', true) }}"
-    # The AO node sends package_name and no application, so fall back to the
-    # trigger's package and the lab's target app rather than failing undefined.
-    application: "{{ application | default(target_app) | default('flask-api-app', true) }}"
-    package: "{{ package | default(package_name) | default('pyyaml', true) }}"
-    previous_version: "{{ previous_version }}"
-    new_version: "{{ new_version }}"
-    validation_passed: "{{ validation_passed | default(false) }}"
-    container_image: "{{ container_image | default('') }}"
+    # These names must not repeat the variable they read. A play var of the
+    # form `package: "{{ package | default(package_name) }}"` is a recursive
+    # template, and both the demo message and the PATCH body failed on it
+    # before Concert was ever called. Measured with the job 1325 extra vars:
+    # ansible-playbook died in the uri task with "maximum recursion depth
+    # exceeded" on `package`. Extra vars still override these.
+    instance_id: "{{ concert_instance_id | default('0000-0000-0000-0000', true) }}"
+    app_name: "{{ target_app | default('flask-api-app') }}"
+    pkg_name: "{{ package_name | default('pyyaml') }}"
+    prior_version: "{{ previous_version }}"
+    updated_version: "{{ new_version }}"
+    passed: "{{ validation_passed | default(false) }}"
+    image_ref: "{{ container_image | default('') }}"
     demo_mode: "{{ lab_demo_mode | default(true) | bool }}"
+    # Job 1337 called {{ concert_url }}/applications/{{ app_name }}/sbom and
+    # Concert returned 404. The documented update is
+    # PATCH /concert/core/api/v1/applications/<id> with the application's
+    # existing build-artifact ids. v1 is the same host as the v2 inventory URL.
+    concert_v1: "{{ concert_url | regex_replace('/api/v2$', '/api/v1') }}"
 
   tasks:
     - name: Report the SBOM write-back without calling Concert (demo mode)
       ansible.builtin.debug:
         msg: >-
-          DEMO MODE: Concert was not written to. A live run would PATCH
-          {{ application }}'s SBOM to record {{ package }}
-          {{ previous_version }} -> {{ new_version }}, closing the loop so the
-          next portfolio query reflects the new version.
+          DEMO MODE: Concert was not written to. A live run records
+          {{ pkg_name }} {{ prior_version }} -> {{ updated_version }} on
+          {{ app_name }}.
       when: demo_mode
 
-    - name: Update Concert inventory with new SBOM data
+    - name: Search Concert for this application
       ansible.builtin.uri:
-        url: "{{ concert_url }}/applications/{{ application }}/sbom"
+        url: "{{ concert_v1 }}/applications?search={{ app_name | urlencode }}"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: concert_search
+      when: not demo_mode
+
+    - name: Keep the matching Concert application id
+      ansible.builtin.set_fact:
+        concert_app_id: "{{ matched.id | default('') }}"
+      vars:
+        rows: "{{ concert_search.json.applications | default([]) }}"
+        exact: "{{ rows | selectattr('name', 'equalto', app_name) | list }}"
+        matched: "{{ (exact if (exact | length > 0) else rows) | first | default({}) }}"
+      when: not demo_mode
+
+    - name: Fail when Concert has no such application
+      ansible.builtin.fail:
+        msg: "Concert has no application named {{ app_name }}."
+      when:
+        - not demo_mode
+        - concert_app_id | default('') | length == 0
+
+    - name: Read the Concert application
+      ansible.builtin.uri:
+        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: concert_app
+      when: not demo_mode
+
+    - name: Collect the build artifacts already on the application
+      ansible.builtin.set_fact:
+        artifact_ids: "{{ concert_app.json.associations.build_artifacts | default([]) | map(attribute='id') | list }}"
+      when: not demo_mode
+
+    - name: Fail when the application has no build artifact to update
+      ansible.builtin.fail:
+        msg: "Concert application {{ app_name }} ({{ concert_app_id }}) has no build artifacts to update."
+      when:
+        - not demo_mode
+        - artifact_ids | default([]) | length == 0
+
+    - name: Update the Concert application
+      ansible.builtin.uri:
+        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
         method: PATCH
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
-          InstanceId: "{{ concert_instance_id }}"
-          Content-Type: "application/json"
+          InstanceId: "{{ instance_id }}"
+          Content-Type: application/json
+          Accept: application/json
         body_format: json
         body:
-          package: "{{ package }}"
-          previous_version: "{{ previous_version }}"
-          new_version: "{{ new_version }}"
-          update_timestamp: "{{ ansible_date_time.iso8601 }}"
-          validation_passed: "{{ validation_passed }}"
-          deployment_method: "tekton-argocd"
-          container_image: "{{ container_image }}"
+          associations:
+            build_artifacts: "{{ artifact_ids }}"
         validate_certs: false
         status_code: [200, 204]
       register: concert_update_response
+      when: not demo_mode
+
+    - name: Publish the write-back for the workflow
+      ansible.builtin.set_stats:
+        data:
+          concert_application_id: "{{ concert_app_id }}"
+          concert_write_status: updated
+          concert_package: "{{ pkg_name }}"
+          concert_previous_version: "{{ prior_version }}"
+          concert_new_version: "{{ updated_version }}"
       when: not demo_mode
 
     - name: Display Concert inventory update results
@@ -66,13 +134,12 @@
           ==========================================
           Concert Inventory Updated
           ==========================================
-          Application: {{ application }}
-          Package: {{ package }}
-          Version Change: {{ previous_version }} → {{ new_version }}
-          Container Image: {{ container_image | default('N/A') }}
-          Validation: {{ 'PASSED ✓' if validation_passed else 'FAILED ✗' }}
+          Application: {{ app_name }} ({{ concert_app_id }})
+          Package: {{ pkg_name }}
+          Version Change: {{ prior_version }} -> {{ updated_version }}
+          Build artifacts confirmed: {{ artifact_ids | length }}
+          Container Image: {{ image_ref | default('N/A') }}
+          Validation: {{ 'PASSED' if passed else 'FAILED' }}
           Timestamp: {{ ansible_date_time.iso8601 }}
-
-          Concert's SBOM inventory for {{ application }} has been updated.
-          Portfolio queries will now reflect the new package version.
           ==========================================
+      when: not demo_mode
