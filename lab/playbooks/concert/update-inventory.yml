@@ -46,9 +46,9 @@
           {{ app_name }}.
       when: demo_mode
 
-    - name: Search Concert for this application
+    - name: List Concert applications
       ansible.builtin.uri:
-        url: "{{ concert_v1 }}/applications?search={{ app_name | urlencode }}"
+        url: "{{ concert_url }}/applications"
         method: GET
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
@@ -61,11 +61,11 @@
 
     - name: Keep the matching Concert application id
       ansible.builtin.set_fact:
-        concert_app_id: "{{ matched.id | default('') }}"
+        concert_app_id: "{{ matched.id | default(matched.name) | default('') }}"
       vars:
-        rows: "{{ concert_search.json.applications | default([]) }}"
+        rows: "{{ concert_search.json.applications | default(concert_search.json | default([])) }}"
         exact: "{{ rows | selectattr('name', 'equalto', app_name) | list }}"
-        matched: "{{ (exact if (exact | length > 0) else rows) | first | default({}) }}"
+        matched: "{{ (exact | first) | default({}) }}"
       when: not demo_mode
 
     - name: Fail when Concert has no such application
@@ -77,7 +77,7 @@
 
     - name: Read the Concert application
       ansible.builtin.uri:
-        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
+        url: "{{ concert_url }}/applications/{{ app_name }}"
         method: GET
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
@@ -90,19 +90,20 @@
 
     - name: Collect the build artifacts already on the application
       ansible.builtin.set_fact:
-        artifact_ids: "{{ concert_app.json.associations.build_artifacts | default([]) | map(attribute='id') | list }}"
+        artifact_ids: "{{ (concert_app.json.associations.build_artifacts | default(concert_app.json.build_artifacts) | default([])) | map(attribute='id') | list }}"
+        concert_app_keys: "{{ concert_app.json.keys() | list }}"
       when: not demo_mode
 
     - name: Fail when the application has no build artifact to update
       ansible.builtin.fail:
-        msg: "Concert application {{ app_name }} ({{ concert_app_id }}) has no build artifacts to update."
+        msg: "Concert application {{ app_name }} returned keys {{ concert_app_keys | default([]) }} and no build artifact ids."
       when:
         - not demo_mode
         - artifact_ids | default([]) | length == 0
 
     - name: Update the Concert application
       ansible.builtin.uri:
-        url: "{{ concert_v1 }}/applications/{{ concert_app_id }}"
+        url: "{{ concert_url }}/applications/{{ app_name }}"
         method: PATCH
         headers:
           Authorization: "C_API_KEY {{ concert_api_key }}"
