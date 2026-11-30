@@ -42,6 +42,7 @@
     image_ref: "{{ container_image | default('') }}"
     demo_mode: "{{ lab_demo_mode | default(true) | bool }}"
     concert_ingest: "{{ concert_url | regex_replace('/core/api/v2$', '/ingestion/api/v1/upload_files') }}"
+    concert_toc: "{{ concert_url | regex_replace('/core/api/v2$', '/ingestion/api/v1/table_of_contents/lz/search') }}"
 
   tasks:
     - name: Report the SBOM write-back without calling Concert (demo mode)
@@ -256,24 +257,67 @@
         - not demo_mode
         - not (already_current | bool)
 
+    # ansible.builtin.uri form-multipart turned this JSON into a Python dict
+    # repr before Concert stored it. Job 1364 was HTTP 202, then the event log
+    # said "The BOM JSON can't be unmarshalled." The landing-zone object was
+    # base64 of {'bomFormat': 'ConcertDef', ...}. Send the file bytes instead.
+    - name: Write the uploader
+      ansible.builtin.copy:
+        dest: /tmp/upload-concert-sbom.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import ssl
+          import urllib.request
+
+          payload = open("/tmp/wire-transfer-svc-concertdef.json", "rb").read()
+          if not payload.lstrip().startswith(b"{"):
+              raise SystemExit("SBOM file is not JSON")
+          boundary = "----concertsbom"
+          body = (
+              f"--{boundary}\r\n"
+              'Content-Disposition: form-data; name="data_type"\r\n\r\n'
+              "application_sbom\r\n"
+              f"--{boundary}\r\n"
+              'Content-Disposition: form-data; name="filename"; filename="wire-transfer-svc.json"\r\n'
+              "Content-Type: application/json\r\n\r\n"
+          ).encode() + payload + f"\r\n--{boundary}--\r\n".encode()
+          request = urllib.request.Request(os.environ["CONCERT_INGEST_URL"], data=body, method="POST")
+          request.add_header("Authorization", "C_API_KEY " + os.environ["CONCERT_API_TOKEN"])
+          request.add_header("InstanceId", os.environ["CONCERT_INSTANCE_ID"])
+          request.add_header("Accept", "application/json")
+          request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+          with urllib.request.urlopen(request, context=ssl._create_unverified_context(), timeout=60) as response:
+              parsed = {"status": response.status, "body": json.loads(response.read().decode())}
+          open("/tmp/concert-upload.json", "w").write(json.dumps(parsed))
+          print(parsed["status"])
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
     - name: Upload the application definition
-      ansible.builtin.uri:
-        url: "{{ concert_ingest }}"
-        method: POST
-        headers:
-          Authorization: "C_API_KEY {{ concert_api_key }}"
-          InstanceId: "{{ instance_id }}"
-          Accept: application/json
-        body_format: form-multipart
-        body:
-          data_type: application_sbom
-          filename:
-            filename: wire-transfer-svc.json
-            mime_type: application/json
-            content: "{{ lookup('file', '/tmp/wire-transfer-svc-concertdef.json') }}"
-        validate_certs: false
-        status_code: [200, 202]
-      register: concert_upload
+      ansible.builtin.command: python3 /tmp/upload-concert-sbom.py
+      environment:
+        CONCERT_INGEST_URL: "{{ concert_ingest }}"
+        CONCERT_INSTANCE_ID: "{{ instance_id }}"
+      register: upload_run
+      changed_when: upload_run.rc == 0
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Read the upload response
+      ansible.builtin.slurp:
+        src: /tmp/concert-upload.json
+      register: upload_file
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Keep the ingestion event id
+      ansible.builtin.set_fact:
+        concert_upload: "{{ upload_file.content | b64decode | from_json }}"
       when:
         - not demo_mode
         - not (already_current | bool)
@@ -282,11 +326,43 @@
       ansible.builtin.debug:
         msg: >-
           Concert accepted the SBOM (HTTP {{ concert_upload.status }}).
-          Event {{ concert_upload.json.event_ids | default([]) | first | default('') }}.
+          Event {{ concert_upload.body.event_ids | default([]) | first | default('') }}.
           Environments {{ concert_sbom.environments | map(attribute='name') | list }}.
       when:
         - not demo_mode
         - not (already_current | bool)
+
+    - name: Wait until Concert finishes processing the SBOM
+      ansible.builtin.uri:
+        url: "{{ concert_toc }}"
+        method: POST
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Content-Type: application/json
+          Accept: application/json
+        body_format: json
+        body:
+          search: "{{ concert_upload.body.event_ids[0] }}"
+        validate_certs: false
+        status_code: 200
+      register: toc
+      until: toc.json.toc_records[0].status in ['processing_completed', 'error_processing']
+      retries: 24
+      delay: 5
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Fail when Concert rejected the SBOM
+      ansible.builtin.fail:
+        msg: >-
+          Concert ingestion {{ toc.json.toc_records[0].status }}:
+          {{ toc.json.toc_records[0].additional_details | default('no detail') }}
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+        - toc.json.toc_records[0].status != 'processing_completed'
 
     - name: Read the library version Concert stored
       ansible.builtin.uri:
