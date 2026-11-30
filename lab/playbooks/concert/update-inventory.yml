@@ -364,6 +364,65 @@
         - not (already_current | bool)
         - toc.json.toc_records[0].status != 'processing_completed'
 
+    # A completed application SBOM adds the new library instance and leaves
+    # the previous one in place. Job 1368 stored 1.4.200.rhlw-00001 beside
+    # 1.4.200, so a later portfolio query still treats the old instance as
+    # the version in use. Remove the instances this deployment replaces
+    # only after the new one is present.
+    - name: Read library instances after ingestion
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/build_artifacts/{{ package_instances[0].build_artifact_id }}/instances"
+        method: GET
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: 200
+      register: ingested_instances
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Separate the deployed version from the ones it replaces
+      ansible.builtin.set_fact:
+        deployed_instances: "{{ matched | selectattr('library_version', 'equalto', updated_version) | list }}"
+        stale_instances: "{{ matched | rejectattr('library_version', 'equalto', updated_version) | list }}"
+      vars:
+        matched: "{{ ingested_instances.json.instances | default([]) | selectattr('build_artifact_name', 'equalto', pkg_name) | list }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+
+    - name: Fail when the new version was not stored
+      ansible.builtin.fail:
+        msg: >-
+          Concert finished the SBOM but {{ pkg_name }} has no instance at
+          {{ updated_version }}. Stored versions:
+          {{ stale_instances | map(attribute='library_version') | list }}.
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+        - deployed_instances | length == 0
+
+    - name: Remove the library versions this deployment replaces
+      ansible.builtin.uri:
+        url: "{{ concert_url }}/build_artifacts/{{ item.build_artifact_id }}/instances/{{ item.id }}"
+        method: DELETE
+        headers:
+          Authorization: "C_API_KEY {{ concert_api_key }}"
+          InstanceId: "{{ instance_id }}"
+          Accept: application/json
+        validate_certs: false
+        status_code: [200, 202, 204]
+      loop: "{{ stale_instances }}"
+      loop_control:
+        label: "{{ item.library_version | default(item.id) }}"
+      when:
+        - not demo_mode
+        - not (already_current | bool)
+        - stale_instances | length > 0
+
     - name: Read the library version Concert stored
       ansible.builtin.uri:
         url: "{{ concert_url }}/build_artifacts/{{ package_instances[0].build_artifact_id }}/instances"
@@ -376,8 +435,8 @@
         status_code: 200
       register: version_readback
       until: stored_versions == [updated_version]
-      retries: 18
-      delay: 10
+      retries: 6
+      delay: 5
       vars:
         stored_versions: "{{ version_readback.json.instances | default([]) | selectattr('build_artifact_name', 'equalto', pkg_name) | map(attribute='library_version') | unique | sort | list }}"
       when:
