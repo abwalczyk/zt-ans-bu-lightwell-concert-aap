@@ -12,10 +12,15 @@ the execution environment. Nothing in the summary file is a credential.
 
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# The controller execution environment does not trust the demo route CA.
+# Same choice as validate_certs: false on the Concert calls in this directory.
+CONTEXT = ssl._create_unverified_context()
 
 SUMMARY = "/tmp/lightwell-launch-summary.json"
 AO_DEFAULT = (
@@ -55,7 +60,7 @@ def token(base):
     )
     request.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=30, context=CONTEXT) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as exc:
         fail(f"AO token request failed with HTTP {exc.code}")
@@ -74,7 +79,7 @@ def post_webhook(base, access, body):
     request.add_header("Authorization", "Bearer " + access)
     request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=30, context=CONTEXT) as response:
             response.read()
             return response.status
     except urllib.error.HTTPError as exc:
