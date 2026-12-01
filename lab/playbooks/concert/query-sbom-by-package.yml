@@ -16,6 +16,11 @@
 #   concert_affected_apps: List of those applications
 #   concert_target_app_found: Boolean (whether target app is in the list)
 #   concert_current_version: Current package version in target app
+#
+# When launch_application_builds is true, and this is not a demo run, the
+# same play starts one Build workflow execution per affected application.
+# The launch has to live in this play: a later play cannot see the list.
+# The Build run classifies that one application. This play does not.
 
 - name: Query Concert SBOM Inventory by package
   hosts: localhost
@@ -170,3 +175,66 @@
           {% endif %}
           {% endfor %}
           ==========================================
+
+    # The affected list exists only in this play. Start asks for the launch;
+    # the inventory template does not, so a plain inventory run stays put.
+    - name: Launch one Build workflow per affected application
+      when:
+        - launch_application_builds | default(false) | bool
+        - not (demo_mode | bool)
+      block:
+        - name: Require the parent incident before launching builds
+          ansible.builtin.assert:
+            that:
+              - parent_incident | default('') | length > 0
+            fail_msg: parent_incident is required when launch_application_builds is true
+
+        - name: Write the affected application list for the launcher
+          ansible.builtin.copy:
+            dest: /tmp/lightwell-affected-apps.json
+            mode: "0600"
+            content: "{{ inventory_data.affected_applications | default([]) | to_json }}"
+
+        - name: Start a Build execution for each affected application
+          ansible.builtin.command:
+            argv:
+              - python3
+              - "{{ playbook_dir }}/launch_application_builds.py"
+          environment:
+            AFFECTED_APPS_FILE: /tmp/lightwell-affected-apps.json
+            PARENT_INCIDENT: "{{ parent_incident }}"
+            PACKAGE_NAME: "{{ package_name }}"
+            PACKAGE_VERSION: "{{ package_version }}"
+            FIXES_CVE: "{{ fixes_cve | default('') }}"
+            SEVERITY: "{{ severity | default('critical') }}"
+            REPOSITORY: "{{ repository | default('') }}"
+            CHECKSUM: "{{ checksum | default('') }}"
+            ARTIFACT_ID: "{{ artifact_id | default('') }}"
+            ARTIFACT_URL: "{{ artifact_url | default('') }}"
+            AO_URL: "{{ lookup('env', 'AO_URL') | default('https://automation-orchestrator-automation-orchestrator.apps.apd-rosa-demo.3ece.p1.openshiftapps.com', true) }}"
+            AO_CLIENT_ID: "{{ lookup('env', 'AO_CLIENT_ID') }}"
+            AO_CLIENT_SECRET: "{{ lookup('env', 'AO_CLIENT_SECRET') }}"
+          register: launch_result
+          changed_when: true
+          no_log: true
+
+        - name: Read the Build launch summary
+          ansible.builtin.slurp:
+            src: /tmp/lightwell-launch-summary.json
+          register: launch_summary
+
+        - name: Publish how many Build executions started
+          ansible.builtin.set_stats:
+            data:
+              builds_launched: "{{ launch_body.launched }}"
+              build_applications: "{{ launch_body.applications }}"
+          vars:
+            launch_body: "{{ launch_summary.content | b64decode | from_json }}"
+
+        - name: Fail the inventory job when a Build execution did not start
+          ansible.builtin.assert:
+            that:
+              - launch_body.ok | bool
+            fail_msg: "{{ launch_body.error | default('one or more Build launches failed') }}"
+          vars:
+            launch_body: "{{ launch_summary.content | b64decode | from_json }}"

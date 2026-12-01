@@ -265,6 +265,33 @@
           demo_downstream: 0
         state: present
 
+    # Inventory plus one Build execution per application still on an older
+    # build. launch_application_builds stays false on the template; the Start
+    # workflow turns it on and supplies the parent incident number.
+    - name: Create job template - Concert inventory and launch builds
+      ansible.controller.job_template:
+        name: "Concert - Inventory and Launch Builds"
+        organization: "{{ workshop_org }}"
+        job_type: run
+        inventory: "{{ workshop_inventory_name }}"
+        project: "{{ workshop_project_name }}"
+        playbook: lab/playbooks/concert/query-sbom-by-package.yml
+        credentials:
+          - "{{ workshop_credential_name }}"
+          - "{{ workshop_concert_credential_name }}"
+          - "{{ workshop_ao_credential_name }}"
+        execution_environment: "{{ workshop_ee_name }}"
+        ask_variables_on_launch: true
+        extra_vars:
+          package_name: "{{ lightwell_package }}"
+          package_version: "{{ lightwell_version }}"
+          target_app: "{{ target_app }}"
+          concert_api_url: "{{ concert_api_url }}"
+          concert_instance_id: "{{ concert_instance_id }}"
+          lab_demo_mode: "{{ lab_demo_mode }}"
+          launch_application_builds: false
+        state: present
+
     # ── Job Templates - Update Execution ───────────────────────────────
     - name: Create job template - Update Dependency in Git
       ansible.controller.job_template:
