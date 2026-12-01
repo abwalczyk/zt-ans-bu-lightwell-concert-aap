@@ -1,0 +1,10 @@
+---
+# One Controller job for the Start workflow's Concert step.
+#
+# Inventory says which applications still run an older build of the published
+# package. Topology classifies governance_route from that application. The two
+# plays used to be two Automation Orchestrator steps. Both sets of stats land
+# on this job, and the route switch reads governance_route from it.
+
+- import_playbook: query-sbom-by-package.yml
+- import_playbook: query-topology.yml

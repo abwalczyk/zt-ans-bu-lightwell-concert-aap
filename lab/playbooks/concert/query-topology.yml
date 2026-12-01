@@ -16,7 +16,7 @@
 #   concert_downstream_dependencies: List of apps that depend on this one
 #   concert_dependency_count: Number of downstream dependencies
 #   governance_route: One of auto_patch_approved, manual_patching_required,
-#     application_patched, fallback. This is the artifact the AO switch reads,
+#     or fallback. This is the artifact the AO switch reads,
 #     in the same role SBOM/VEX correlation's governance_route plays in the
 #     Lightwell remediation flow. The classification uses Concert inventory
 #     and topology instead of a TPA SBOM/VEX lookup.
@@ -139,13 +139,11 @@
         has_prod: "{{ topology_data.deployments | default([]) | selectattr('environment', 'defined') | selectattr('environment', 'equalto', 'production') | list | length > 0 }}"
         route_dependency_count: "{{ topology_data.downstream_dependencies | default([]) | length }}"
 
-    # Same four route names as the Lightwell remediation flow's governance
-    # switch. An explicit override (the remediation flow's demo hook) wins.
-    # Otherwise the route is classified from Concert: nothing affected is a
-    # fallback, an already-deployed event closes the loop, downstream
-    # consumers need a person, and a production critical/high fix is the
-    # auto-patch path. Anything still affected but not auto-approved is
-    # manual patching — there is no separate "schedule" route.
+    # Three route names. An explicit override wins. Otherwise the route is
+    # classified from Concert: an already-deployed publication and a portfolio
+    # that does not need the fix are fallback, downstream consumers need a
+    # person, and a production critical/high fix is the auto-patch path.
+    # Anything still affected but not auto-approved is manual patching.
     - name: Normalize Concert facts used to classify the governance route
       ansible.builtin.set_fact:
         route_override: "{{ governance_route | default('') | string }}"
@@ -158,14 +156,14 @@
         route_severity: "{{ severity | default('critical') | string | lower }}"
         route_deployed: "{{ deployment_status | default('') | string == 'deployed' }}"
 
-    - name: Use an explicit governance route override when it is one of the four routes
+    - name: Use an explicit governance route override when it is one of the three routes
       ansible.builtin.set_fact:
         derived_governance_route: "{{ route_override }}"
-      when: route_override in ['auto_patch_approved', 'manual_patching_required', 'application_patched', 'fallback']
+      when: route_override in ['auto_patch_approved', 'manual_patching_required', 'fallback']
 
-    - name: Route an already-deployed publication to application_patched
+    - name: Route an already-deployed publication to fallback
       ansible.builtin.set_fact:
-        derived_governance_route: application_patched
+        derived_governance_route: fallback
       when:
         - derived_governance_route is not defined
         - route_deployed | bool

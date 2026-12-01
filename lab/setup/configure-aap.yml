@@ -239,6 +239,32 @@
           demo_downstream: 0
         state: present
 
+    - name: Create job template - Concert inventory and topology
+      ansible.controller.job_template:
+        name: "Concert - Inventory and Topology"
+        organization: "{{ workshop_org }}"
+        job_type: run
+        inventory: "{{ workshop_inventory_name }}"
+        project: "{{ workshop_project_name }}"
+        playbook: lab/playbooks/concert/query-inventory-and-topology.yml
+        credentials:
+          - "{{ workshop_credential_name }}"
+          - "{{ workshop_concert_credential_name }}"
+        execution_environment: "{{ workshop_ee_name }}"
+        ask_variables_on_launch: true
+        extra_vars:
+          package_name: "{{ lightwell_package }}"
+          package_version: "{{ lightwell_version }}"
+          target_app: "{{ target_app }}"
+          application: "{{ target_app }}"
+          current_version: "{{ current_version }}"
+          app_repo_url: "{{ app_repo_url }}"
+          concert_api_url: "{{ concert_api_url }}"
+          concert_instance_id: "{{ concert_instance_id }}"
+          lab_demo_mode: "{{ lab_demo_mode }}"
+          demo_downstream: 0
+        state: present
+
     # ── Job Templates - Update Execution ───────────────────────────────
     - name: Create job template - Update Dependency in Git
       ansible.controller.job_template:
