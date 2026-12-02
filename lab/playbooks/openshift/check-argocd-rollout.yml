@@ -1,0 +1,131 @@
+---
+# Refresh the Argo CD application and report whether the rollout is healthy.
+#
+# Deploy runs this after the Tekton build. A result other than Healthy leaves
+# the parent incident open. The OpenShift token arrives as K8S_AUTH_API_KEY
+# from the job credential.
+
+- name: Check the Argo CD rollout
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_name: "{{ target_app | default('wire-transfer-svc') }}"
+    gitops_namespace: "{{ argocd_namespace | default('openshift-gitops') }}"
+    workload_namespace: "{{ app_namespace | default('wire-transfer') }}"
+
+  tasks:
+    - name: Write the Argo CD client
+      ansible.builtin.copy:
+        dest: /tmp/check-argocd-rollout.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import ssl
+          import time
+          import urllib.error
+          import urllib.request
+
+          host = os.environ.get("K8S_AUTH_HOST", "").rstrip("/")
+          token = os.environ.get("K8S_AUTH_API_KEY", "")
+          app = os.environ.get("TARGET_APP", "wire-transfer-svc")
+          gitops_namespace = os.environ.get("ARGOCD_NAMESPACE", "openshift-gitops")
+          workload_namespace = os.environ.get("APP_NAMESPACE", "wire-transfer")
+
+          def emit(payload, code=0):
+              print(json.dumps(payload))
+              raise SystemExit(code)
+
+          if not host or not token:
+              emit({"status": "error", "message": "OpenShift API host or token is missing."}, 1)
+
+          context = ssl._create_unverified_context()
+
+          def call(method, path, payload=None, content_type="application/json"):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(host + path, data=data, method=method)
+              request.add_header("Authorization", "Bearer " + token)
+              if payload is not None:
+                  request.add_header("Content-Type", content_type)
+              try:
+                  with urllib.request.urlopen(request, context=context, timeout=40) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")[:300]
+                  emit({"status": "error", "message": "OpenShift HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
+
+          app_path = "/apis/argoproj.io/v1alpha1/namespaces/%s/applications/%s" % (gitops_namespace, app)
+          call(
+              "PATCH",
+              app_path,
+              {"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}},
+              "application/merge-patch+json",
+          )
+          sync = ""
+          health = ""
+          revision = ""
+          for _ in range(24):
+              status, current = call("GET", app_path)
+              app_status = current.get("status") or {}
+              sync = (app_status.get("sync") or {}).get("status") or ""
+              health = (app_status.get("health") or {}).get("status") or ""
+              revision = (app_status.get("sync") or {}).get("revision") or ""
+              if sync == "Synced" and health == "Healthy":
+                  break
+              time.sleep(5)
+          ready = ""
+          image = ""
+          replicas = 0
+          desired = 0
+          status, deploy = call(
+              "GET",
+              "/apis/apps/v1/namespaces/%s/deployments/%s" % (workload_namespace, app),
+          )
+          deploy_status = deploy.get("status") or {}
+          spec = ((deploy.get("spec") or {}).get("template") or {}).get("spec") or {}
+          containers = spec.get("containers") or [{}]
+          image = (containers[0] or {}).get("image") or ""
+          replicas = deploy_status.get("readyReplicas") or 0
+          desired = (deploy.get("spec") or {}).get("replicas") or 0
+          ready = "%s/%s" % (replicas, desired)
+          rolled_out = desired > 0 and replicas == desired
+          outcome = "Healthy" if sync == "Synced" and health == "Healthy" and rolled_out else (health or "Unknown")
+          emit({
+              "status": outcome,
+              "sync": sync,
+              "health": outcome,
+              "revision": revision,
+              "ready": ready,
+              "image": image,
+              "application": app,
+          })
+
+    - name: Refresh Argo CD and read the rollout
+      ansible.builtin.command: python3 /tmp/check-argocd-rollout.py
+      environment:
+        TARGET_APP: "{{ app_name }}"
+        ARGOCD_NAMESPACE: "{{ gitops_namespace }}"
+        APP_NAMESPACE: "{{ workload_namespace }}"
+      register: rollout_run
+      changed_when: false
+
+    - name: Read the rollout result
+      ansible.builtin.set_fact:
+        rollout_result: "{{ rollout_run.stdout | from_json }}"
+
+    - name: Publish the rollout for the workflow
+      ansible.builtin.set_stats:
+        data:
+          argocd_health: "{{ rollout_result.status }}"
+          argocd_sync_status: "{{ rollout_result.sync | default('') }}"
+          argocd_revision: "{{ rollout_result.revision | default('') }}"
+          argocd_ready: "{{ rollout_result.ready | default('') }}"
+          running_image: "{{ rollout_result.image | default('') }}"
+
+    - name: Show the rollout
+      ansible.builtin.debug:
+        msg: >-
+          {{ app_name }} {{ rollout_result.sync | default('') }}
+          {{ rollout_result.status }}. {{ rollout_result.ready | default('') }}
+          {{ rollout_result.image | default('') }}

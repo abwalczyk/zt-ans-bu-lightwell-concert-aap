@@ -1,0 +1,102 @@
+---
+# Start the application's Tekton pipeline and wait for it to finish.
+#
+# Deploy runs this after a merge request is accepted. The OpenShift token
+# arrives as K8S_AUTH_API_KEY from the job credential.
+
+- name: Run the Tekton build
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_name: "{{ target_app | default('wire-transfer-svc') }}"
+    pipeline: "{{ pipeline_name | default('wire-transfer-build') }}"
+    build_namespace: "{{ tekton_namespace | default('wire-transfer') }}"
+
+  tasks:
+    - name: Write the Tekton client
+      ansible.builtin.copy:
+        dest: /tmp/run-tekton-build.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import ssl
+          import time
+          import urllib.error
+          import urllib.request
+
+          host = os.environ.get("K8S_AUTH_HOST", "").rstrip("/")
+          token = os.environ.get("K8S_AUTH_API_KEY", "")
+          namespace = os.environ.get("TEKTON_NAMESPACE", "wire-transfer")
+          pipeline = os.environ.get("PIPELINE_NAME", "wire-transfer-build")
+          app = os.environ.get("TARGET_APP", "")
+
+          def emit(payload, code=0):
+              print(json.dumps(payload))
+              raise SystemExit(code)
+
+          if not host or not token:
+              emit({"status": "error", "message": "OpenShift API host or token is missing."}, 1)
+
+          context = ssl._create_unverified_context()
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(host + path, data=data, method=method)
+              request.add_header("Authorization", "Bearer " + token)
+              request.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(request, context=context, timeout=40) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")[:300]
+                  emit({"status": "error", "message": "OpenShift HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
+
+          body = {
+              "apiVersion": "tekton.dev/v1",
+              "kind": "PipelineRun",
+              "metadata": {"generateName": pipeline + "-", "namespace": namespace},
+              "spec": {"pipelineRef": {"name": pipeline}},
+          }
+          status, created = call("POST", "/apis/tekton.dev/v1/namespaces/%s/pipelineruns" % namespace, body)
+          name = created.get("metadata", {}).get("name", "")
+          succeeded = ""
+          message = ""
+          for _ in range(40):
+              status, run = call("GET", "/apis/tekton.dev/v1/namespaces/%s/pipelineruns/%s" % (namespace, name))
+              conditions = (run.get("status") or {}).get("conditions") or []
+              done = [item for item in conditions if item.get("type") == "Succeeded"]
+              if done and done[0].get("status") in ("True", "False"):
+                  succeeded = done[0].get("status")
+                  message = done[0].get("message") or ""
+                  break
+              time.sleep(5)
+          if succeeded != "True":
+              emit({"status": "error", "pipelinerun": name, "message": message or "Tekton build did not succeed."}, 1)
+          emit({"status": "success", "pipelinerun": name, "namespace": namespace, "pipeline": pipeline, "application": app})
+
+    - name: Start the pipeline and wait for it
+      ansible.builtin.command: python3 /tmp/run-tekton-build.py
+      environment:
+        TARGET_APP: "{{ app_name }}"
+        PIPELINE_NAME: "{{ pipeline }}"
+        TEKTON_NAMESPACE: "{{ build_namespace }}"
+      register: build_run
+      changed_when: "'\"status\": \"success\"' in build_run.stdout"
+
+    - name: Read the build result
+      ansible.builtin.set_fact:
+        build_result: "{{ build_run.stdout | from_json }}"
+
+    - name: Publish the build for the workflow
+      ansible.builtin.set_stats:
+        data:
+          tekton_status: "{{ build_result.status }}"
+          tekton_pipelinerun: "{{ build_result.pipelinerun | default('') }}"
+          tekton_namespace: "{{ build_result.namespace | default(build_namespace) }}"
+          tekton_pipeline: "{{ build_result.pipeline | default(pipeline) }}"
+
+    - name: Show the build
+      ansible.builtin.debug:
+        msg: "{{ pipeline }} {{ build_result.status }}. {{ build_result.pipelinerun | default('') }}"
