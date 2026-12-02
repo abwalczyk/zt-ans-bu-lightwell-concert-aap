@@ -1,0 +1,235 @@
+---
+# Bump a package from its vulnerable version to the Lightwell version and
+# open a GitLab merge request.
+#
+# The application is whichever repository the run names. Auto merge accepts
+# the request. Manual merge leaves it open. The token arrives as GITLAB_TOKEN
+# from the job credential and is not stored on the workflow.
+
+- name: Bump a package and open a merge request
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_name: "{{ target_app | default('') }}"
+    pkg_name: "{{ package_name | default('') }}"
+    pkg_version: "{{ package_version | default('') }}"
+    prior_version: "{{ previous_version | default('') }}"
+    cve: "{{ fixes_cve | default('') }}"
+    parent: "{{ parent_incident | default('') }}"
+    repo_url: "{{ repository | default('') }}"
+    gitlab_url: "{{ gitlab_base_url | default('https://gitlab.apps.cluster-rlzwp.dyn.redhatworkshops.io') }}"
+    project_ref: "{{ gitlab_project_id | default('') }}"
+    accept_mr: "{{ auto_merge | default(false) | bool }}"
+
+  tasks:
+    - name: Write the package-bump client
+      ansible.builtin.copy:
+        dest: /tmp/bump-package-mr.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import re
+          import ssl
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          app = os.environ.get("TARGET_APP", "").strip()
+          package = os.environ.get("PACKAGE_NAME", "").strip()
+          version = os.environ.get("PACKAGE_VERSION", "").strip()
+          previous = os.environ.get("PREVIOUS_VERSION", "").strip()
+          cve = os.environ.get("FIXES_CVE", "").strip()
+          parent = os.environ.get("PARENT_INCIDENT", "").strip()
+          repository = os.environ.get("REPOSITORY", "").strip()
+          base = os.environ.get("GITLAB_URL", "").rstrip("/")
+          project_ref = os.environ.get("GITLAB_PROJECT_ID", "").strip()
+          token = os.environ.get("GITLAB_TOKEN", "")
+          auto_merge = os.environ.get("AUTO_MERGE", "").strip().lower() in ("1", "true", "yes")
+
+          def emit(payload, code=0):
+              print(json.dumps(payload))
+              raise SystemExit(code)
+
+          if not token or not version or not previous or not package or not base:
+              emit({"status": "error", "message": "Package name, both versions, GitLab URL, or token is missing."}, 1)
+          if previous == version:
+              emit({"status": "already_current", "url": "", "iid": "", "branch": "", "previous": previous, "version": version, "files": []})
+
+          context = ssl._create_unverified_context()
+
+          def call(method, path, payload=None, raw=False):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(base + "/api/v4" + path, data=data, method=method)
+              request.add_header("PRIVATE-TOKEN", token)
+              if payload is not None:
+                  request.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(request, context=context, timeout=40) as response:
+                      body = response.read()
+                      if raw:
+                          return response.status, body.decode(errors="replace")
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")[:300]
+                  emit({"status": "error", "message": "GitLab HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
+
+          def project_id():
+              if project_ref:
+                  return urllib.parse.quote(project_ref, safe="")
+              host = urllib.parse.urlparse(base).netloc
+              candidate = repository[:-4] if repository.endswith(".git") else repository
+              if host and host in candidate:
+                  path = urllib.parse.urlparse(candidate).path.strip("/")
+                  if path:
+                      return urllib.parse.quote(path, safe="")
+              if not app:
+                  emit({"status": "error", "message": "No GitLab project, repository URL, or application name was provided."}, 1)
+              status, projects = call("GET", "/projects?simple=true&per_page=50&search=%s" % urllib.parse.quote(app))
+              matches = [item for item in projects if item.get("path") == app or item.get("name") == app]
+              if len(matches) != 1:
+                  emit({"status": "error", "message": "GitLab project for %s was not found." % app}, 1)
+              return str(matches[0]["id"])
+
+          project = project_id()
+          branch = "lightwell-" + package.replace("/", "-") + "-" + version.replace("/", "-")
+
+          def finish(mr, changed_files):
+              payload = {
+                  "status": "merged" if auto_merge else "opened",
+                  "url": mr.get("web_url", ""),
+                  "iid": mr.get("iid", ""),
+                  "branch": branch,
+                  "previous": previous,
+                  "version": version,
+                  "files": changed_files,
+              }
+              if not auto_merge:
+                  emit(payload)
+              iid = mr.get("iid")
+              for _ in range(12):
+                  status, current = call("GET", "/projects/%s/merge_requests/%s" % (project, iid))
+                  if current.get("state") == "merged":
+                      payload["url"] = current.get("web_url", payload["url"])
+                      payload["status"] = "merged"
+                      emit(payload)
+                  readiness = current.get("detailed_merge_status") or current.get("merge_status")
+                  if readiness in ("mergeable", "can_be_merged"):
+                      break
+                  if readiness in ("cannot_be_merged", "conflict"):
+                      emit({"status": "error", "message": "Merge request !%s cannot be merged (%s)." % (iid, readiness)}, 1)
+                  time.sleep(2)
+              status, merged = call(
+                  "PUT",
+                  "/projects/%s/merge_requests/%s/merge" % (project, iid),
+                  {"should_remove_source_branch": True},
+              )
+              payload["status"] = "merged"
+              payload["url"] = merged.get("web_url", payload["url"])
+              emit(payload)
+
+          status, opened = call(
+              "GET",
+              "/projects/%s/merge_requests?state=opened&source_branch=%s" % (project, urllib.parse.quote(branch)),
+          )
+          if opened:
+              finish(opened[0], [])
+
+          status, tree = call("GET", "/projects/%s/repository/tree?recursive=true&per_page=100&ref=main" % project)
+          blobs = [item["path"] for item in tree if item.get("type") == "blob"][:80]
+          package_token = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(package) + r"(?![A-Za-z0-9_.-])", re.IGNORECASE)
+          version_token = re.compile(re.escape(previous) + r"(?![A-Za-z0-9.])")
+          edits = []
+          saw_package = False
+          saw_new = False
+          for path in blobs:
+              status, content = call(
+                  "GET",
+                  "/projects/%s/repository/files/%s/raw?ref=main" % (project, urllib.parse.quote(path, safe="")),
+                  raw=True,
+              )
+              if "\x00" in content or len(content) > 200000:
+                  continue
+              lines = content.splitlines(keepends=True)
+              hit_at = [index for index, line in enumerate(lines) if package_token.search(line)]
+              if hit_at:
+                  saw_package = True
+              if package_token.search(content) and version in content:
+                  saw_new = True
+              changed = False
+              for index, line in enumerate(lines):
+                  near = any(abs(index - hit) <= 3 for hit in hit_at)
+                  if near and version_token.search(line):
+                      replacement, count = version_token.subn(version, line)
+                      if count:
+                          lines[index] = replacement
+                          changed = True
+              if changed:
+                  edits.append((path, "".join(lines)))
+
+          if not edits:
+              if saw_package and saw_new:
+                  emit({"status": "already_current", "url": "", "iid": "", "branch": "", "previous": previous, "version": version, "files": []})
+              emit({"status": "error", "message": "No file pins %s at %s." % (package, previous)}, 1)
+
+          message = "Bump %s to Lightwell %s" % (package, version)
+          detail = "Replace %s %s with Lightwell %s." % (package, previous, version)
+          if app:
+              detail += " Application %s." % app
+          if parent:
+              detail += " Parent %s." % parent
+          if cve:
+              detail += " Fixes %s." % cve
+          status, commit = call("POST", "/projects/%s/repository/commits" % project, {
+              "branch": branch,
+              "start_branch": "main",
+              "commit_message": message + "\n\n" + detail,
+              "actions": [{"action": "update", "file_path": path, "content": content} for path, content in edits],
+          })
+          status, mr = call("POST", "/projects/%s/merge_requests" % project, {
+              "source_branch": branch,
+              "target_branch": "main",
+              "title": message,
+              "description": detail + "\n\n" + "\n".join(path for path, content in edits),
+              "remove_source_branch": True,
+          })
+          finish(mr, [path for path, content in edits])
+
+    - name: Ask GitLab to bump the package
+      ansible.builtin.command: python3 /tmp/bump-package-mr.py
+      environment:
+        TARGET_APP: "{{ app_name }}"
+        PACKAGE_NAME: "{{ pkg_name }}"
+        PACKAGE_VERSION: "{{ pkg_version }}"
+        PREVIOUS_VERSION: "{{ prior_version }}"
+        FIXES_CVE: "{{ cve }}"
+        PARENT_INCIDENT: "{{ parent }}"
+        REPOSITORY: "{{ repo_url }}"
+        GITLAB_URL: "{{ gitlab_url }}"
+        GITLAB_PROJECT_ID: "{{ project_ref }}"
+        AUTO_MERGE: "{{ accept_mr | ternary('true', 'false') }}"
+      register: mr_run
+      changed_when: "'\"status\": \"opened\"' in mr_run.stdout or '\"status\": \"merged\"' in mr_run.stdout"
+
+    - name: Read the merge-request result
+      ansible.builtin.set_fact:
+        mr_result: "{{ mr_run.stdout | from_json }}"
+
+    - name: Publish the merge request for the workflow
+      ansible.builtin.set_stats:
+        data:
+          gitlab_mr_status: "{{ mr_result.status }}"
+          gitlab_mr_url: "{{ mr_result.url | default('') }}"
+          gitlab_mr_iid: "{{ mr_result.iid | default('') }}"
+          gitlab_branch: "{{ mr_result.branch | default('') }}"
+          gitlab_previous_package: "{{ mr_result.previous | default('') }}"
+          gitlab_new_package: "{{ mr_result.version | default('') }}"
+          gitlab_files: "{{ mr_result.files | default([]) }}"
+
+    - name: Show the merge request
+      ansible.builtin.debug:
+        msg: >-
+          {{ pkg_name }} {{ prior_version }} -> {{ pkg_version }}
+          {{ mr_result.status }}. {{ mr_result.url | default('no url') }}
+          {{ mr_result.files | default([]) | join(', ') }}
