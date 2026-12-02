@@ -1,9 +1,8 @@
 ---
 # Open a GitLab merge request for wire-transfer-svc.
 #
-# The patch route for wire-transfer-svc opens this merge request. A manual,
-# already-patched, or fallback decision does not run this play. Any other
-# application is left alone.
+# Auto merge sets auto_merge and accepts the request after opening it.
+# Manual merge leaves the request open. Any other application is left alone.
 #
 # The token arrives as GITLAB_TOKEN from the job credential. It is not an
 # extra var, so it is not stored on the workflow.
@@ -19,6 +18,7 @@
     parent: "{{ parent_incident | default('') }}"
     gitlab_url: "{{ gitlab_base_url | default('https://gitlab.apps.cluster-rlzwp.dyn.redhatworkshops.io') }}"
     project_ref: "{{ gitlab_project_id | default('1') }}"
+    accept_mr: "{{ auto_merge | default(false) | bool }}"
 
   tasks:
     - name: Write the GitLab merge-request client
@@ -29,6 +29,7 @@
           import json
           import os
           import ssl
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -41,6 +42,7 @@
           base = os.environ.get("GITLAB_URL", "").rstrip("/")
           project = os.environ.get("GITLAB_PROJECT_ID", "1")
           token = os.environ.get("GITLAB_TOKEN", "")
+          auto_merge = os.environ.get("AUTO_MERGE", "").strip().lower() in ("1", "true", "yes")
 
           def emit(payload, code=0):
               print(json.dumps(payload))
@@ -70,20 +72,48 @@
                   detail = error.read().decode(errors="replace")[:300]
                   emit({"status": "error", "message": "GitLab HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
 
+          def finish(mr, previous, commit_id=""):
+              payload = {
+                  "status": "merged" if auto_merge else "opened",
+                  "url": mr.get("web_url", ""),
+                  "iid": mr.get("iid", ""),
+                  "branch": branch,
+                  "previous": previous,
+                  "version": version,
+              }
+              if commit_id:
+                  payload["commit"] = commit_id
+              if not auto_merge:
+                  emit(payload)
+              iid = mr.get("iid")
+              for _ in range(12):
+                  status, current = call("GET", "/projects/%s/merge_requests/%s" % (project, iid))
+                  if current.get("state") == "merged":
+                      payload["url"] = current.get("web_url", payload["url"])
+                      payload["status"] = "merged"
+                      emit(payload)
+                  readiness = current.get("detailed_merge_status") or current.get("merge_status")
+                  if readiness in ("mergeable", "can_be_merged"):
+                      break
+                  if readiness in ("cannot_be_merged", "conflict"):
+                      emit({"status": "error", "message": "Merge request !%s cannot be merged (%s)." % (iid, readiness)}, 1)
+                  time.sleep(2)
+              status, merged = call(
+                  "PUT",
+                  "/projects/%s/merge_requests/%s/merge" % (project, iid),
+                  {"should_remove_source_branch": True},
+              )
+              payload["status"] = "merged"
+              payload["url"] = merged.get("web_url", payload["url"])
+              emit(payload)
+
           branch = "lightwell-" + version.replace("/", "-")
           status, opened = call(
               "GET",
               "/projects/%s/merge_requests?state=opened&source_branch=%s" % (project, urllib.parse.quote(branch)),
           )
           if opened:
-              emit({
-                  "status": "opened",
-                  "url": opened[0].get("web_url", ""),
-                  "iid": opened[0].get("iid", ""),
-                  "branch": branch,
-                  "previous": "",
-                  "version": version,
-              })
+              finish(opened[0], "")
 
           status, content = call(
               "GET",
@@ -124,15 +154,7 @@
               "description": detail + "\n\nPackage label %s -> %s." % (current, version),
               "remove_source_branch": True,
           })
-          emit({
-              "status": "opened",
-              "url": mr.get("web_url", ""),
-              "iid": mr.get("iid", ""),
-              "branch": branch,
-              "previous": current,
-              "version": version,
-              "commit": (commit.get("short_id") or "")[:12],
-          })
+          finish(mr, current, (commit.get("short_id") or "")[:12])
 
     - name: Ask GitLab to open the merge request
       ansible.builtin.command: python3 /tmp/open-wire-transfer-mr.py
@@ -144,8 +166,9 @@
         PARENT_INCIDENT: "{{ parent }}"
         GITLAB_URL: "{{ gitlab_url }}"
         GITLAB_PROJECT_ID: "{{ project_ref }}"
+        AUTO_MERGE: "{{ accept_mr | ternary('true', 'false') }}"
       register: mr_run
-      changed_when: "'\"status\": \"opened\"' in mr_run.stdout"
+      changed_when: "'\"status\": \"opened\"' in mr_run.stdout or '\"status\": \"merged\"' in mr_run.stdout"
 
     - name: Read the merge-request result
       ansible.builtin.set_fact:
