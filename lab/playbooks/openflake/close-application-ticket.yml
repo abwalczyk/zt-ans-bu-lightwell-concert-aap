@@ -1,0 +1,171 @@
+---
+# Close the application child ticket, or leave that child open.
+#
+# The parent incident belongs to the Lightwell package. One application
+# deploy must not change it, because other applications can still be in
+# flight under the same parent. The Openflake username and password arrive
+# from the job credential and are not stored on the workflow.
+
+- name: Update the application child ticket
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_name: "{{ target_app | default('') }}"
+    pkg_name: "{{ package_name | default('') }}"
+    pkg_version: "{{ package_version | default('') }}"
+    parent: "{{ parent_incident | default('') }}"
+    child: "{{ child_incident | default('') }}"
+    ticket_state: "{{ snow_ticket_state | default('6') }}"
+    flake_url: "{{ snow_instance_url | default(openflake_instance_url) | default('https://openflake-openflake.apps.cluster-rlzwp.dyn.redhatworkshops.io') }}"
+    flake_user: "{{ snow_username | default(openflake_username) | default('') }}"
+    flake_password: "{{ snow_password | default(openflake_password) | default('') }}"
+
+  tasks:
+    - name: Write the child-ticket client
+      ansible.builtin.copy:
+        dest: /tmp/close-application-ticket.py
+        mode: "0700"
+        content: |
+          import json
+          import os
+          import ssl
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          app = os.environ.get("TARGET_APP", "").strip()
+          package = os.environ.get("PACKAGE_NAME", "").strip()
+          version = os.environ.get("PACKAGE_VERSION", "").strip()
+          parent = os.environ.get("PARENT_INCIDENT", "").strip()
+          child = os.environ.get("CHILD_INCIDENT", "").strip()
+          state = os.environ.get("TICKET_STATE", "6").strip()
+          base = os.environ.get("OPENFLAKE_URL", "").rstrip("/")
+          user = os.environ.get("OPENFLAKE_USERNAME", "")
+          password = os.environ.get("OPENFLAKE_PASSWORD", "")
+
+          def emit(payload, code=0):
+              print(json.dumps(payload))
+              raise SystemExit(code)
+
+          if not base or not user or not password or not parent:
+              emit({"status": "error", "message": "Openflake URL, credentials, or parent incident is missing."}, 1)
+
+          context = ssl._create_unverified_context()
+
+          def call(method, path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              request = urllib.request.Request(base + path, data=data, method=method)
+              request.add_header("Authorization", "Basic " + __import__("base64").b64encode(("%s:%s" % (user, password)).encode()).decode())
+              request.add_header("Content-Type", "application/json")
+              request.add_header("Accept", "application/json")
+              try:
+                  with urllib.request.urlopen(request, context=context, timeout=40) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as error:
+                  detail = error.read().decode(errors="replace")[:240]
+                  emit({"status": "error", "message": "Openflake HTTP %s on %s: %s" % (error.code, path.split("?")[0], detail)}, 1)
+
+          def rows(payload):
+              result = payload.get("result", payload)
+              if isinstance(result, list):
+                  return result
+              return [result] if isinstance(result, dict) else []
+
+          def field(row, name):
+              value = row.get(name, "")
+              if isinstance(value, dict):
+                  return str(value.get("display_value") or value.get("value") or "")
+              return str(value or "")
+
+          def load_number(number):
+              query = urllib.parse.urlencode({"sysparm_query": "number=%s" % number, "sysparm_limit": "1"})
+              status, payload = call("GET", "/api/now/table/incident?%s" % query)
+              found = rows(payload)
+              if not found:
+                  emit({"status": "error", "message": "Incident %s was not found." % number}, 1)
+              return found[0]
+
+          if child:
+              chosen = load_number(child)
+          else:
+              query = urllib.parse.urlencode({
+                  "sysparm_query": "parent_incident=%s^ORDERBYDESCnumber" % parent,
+                  "sysparm_limit": "50",
+              })
+              status, payload = call("GET", "/api/now/table/incident?%s" % query)
+              matches = []
+              for row in rows(payload):
+                  number = field(row, "number")
+                  text = " ".join([
+                      field(row, "short_description"),
+                      field(row, "description"),
+                      field(row, "parent_incident"),
+                  ])
+                  if number == parent:
+                      continue
+                  if app and app not in text:
+                      continue
+                  if parent not in text and field(row, "parent_incident") != parent:
+                      continue
+                  matches.append(row)
+              open_rows = [row for row in matches if field(row, "state") not in ("6", "7")]
+              pool = open_rows or matches
+              if not pool:
+                  if state == "6":
+                      emit({"status": "error", "message": "No child incident for %s under %s." % (app or "the application", parent)}, 1)
+                  emit({"status": "not_found", "number": "", "parent": parent, "state": state})
+              chosen = pool[0]
+
+          number = field(chosen, "number")
+          sys_id = field(chosen, "sys_id")
+          if not number or number == parent or not sys_id:
+              emit({"status": "error", "message": "Refusing to update parent incident %s." % parent}, 1)
+
+          body = {"state": state}
+          if state == "6":
+              note = "Deployment of %s is healthy." % (app or "the application")
+              if package or version:
+                  note += " Package %s %s." % (package, version)
+              body["close_code"] = "Solved (Permanently)"
+              body["close_notes"] = note
+          else:
+              body["work_notes"] = "Deployment of %s is not healthy. This child stays open. Parent %s is unchanged." % (app or "the application", parent)
+          call("PATCH", "/api/now/table/incident/%s" % urllib.parse.quote(sys_id, safe=""), body)
+          emit({"status": "updated", "number": number, "parent": parent, "state": state})
+      no_log: true
+
+    - name: Update the child ticket
+      ansible.builtin.command: python3 /tmp/close-application-ticket.py
+      environment:
+        TARGET_APP: "{{ app_name }}"
+        PACKAGE_NAME: "{{ pkg_name }}"
+        PACKAGE_VERSION: "{{ pkg_version }}"
+        PARENT_INCIDENT: "{{ parent }}"
+        CHILD_INCIDENT: "{{ child }}"
+        TICKET_STATE: "{{ ticket_state }}"
+        OPENFLAKE_URL: "{{ flake_url }}"
+        OPENFLAKE_USERNAME: "{{ flake_user }}"
+        OPENFLAKE_PASSWORD: "{{ flake_password }}"
+      register: ticket_run
+      changed_when: "'\"status\": \"updated\"' in ticket_run.stdout"
+      no_log: true
+
+    - name: Read the ticket result
+      ansible.builtin.set_fact:
+        ticket_result: "{{ ticket_run.stdout | from_json }}"
+
+    - name: Publish the child ticket for the workflow
+      ansible.builtin.set_stats:
+        data:
+          child_incident: "{{ ticket_result.number | default('') }}"
+          child_ticket_state: "{{ ticket_result.state | default(ticket_state) }}"
+          child_ticket_status: "{{ ticket_result.status }}"
+          parent_incident: "{{ parent }}"
+
+    - name: Show the child ticket
+      ansible.builtin.debug:
+        msg: >-
+          Child {{ ticket_result.number | default('not found') }}
+          state {{ ticket_result.state | default(ticket_state) }}.
+          Parent {{ parent }} was not changed.
